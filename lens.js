@@ -1,0 +1,265 @@
+(() => {
+"use strict";
+const id="roche-lens", version="1.0.0", name="映迹 · 多图参考", key=Symbol.for(id);
+window[key]?.stop();
+const api=window.Roche, native=window.fetch, storage=api.storage;
+let live=true, renderLog, queue=Promise.resolve(), contexts=new Map();
+const fresh=()=>({version,enabled:false,base:"",model:"",style:"自然手机摄影",limit:6,people:[],logs:[],focus:"",assist:true});
+let db=fresh();
+const ready=storage.get(id).then(x=>{if(x?.version===version) db=x});
+function save(){
+ const copy=structuredClone(db);
+ queue=queue.catch(()=>{}).then(()=>storage.set(id,copy));
+ queue.catch(()=>api.ui.toast("映迹保存失败，请检查本地空间"));
+ return queue;
+}
+const parts={face:"脸",hair:"发型",body:"体型",arm:"手臂/纹身",hand:"手",outfit:"服装",full:"全身"};
+const all=["face","hair","body","outfit"];
+const aliases=p=>[p.name,...p.alias.split(/[,，、]/)].map(x=>x.trim().toLowerCase()).filter(Boolean);
+const empty=/无人物|空无一人|纯风景|不含人物|无人(?:物|场景|出镜|街道|风景|空镜|房间|$|[，,。 ])|空镜|没有人|no (?:human|people|person)|empty (?:room|street)|landscape only/i;
+const mirror=/镜子|对镜|镜中|mirror/i, pov=/第一[人视]|主观视角|\bpov\b|first.person/i;
+function visible(t){
+ if(/手臂|前臂|胳膊|纹身|刺青|forearm|\barms?\b|tattoo/i.test(t)&&!/脸和|脸与|face and/.test(t))return ["arm"];
+ if(/手部|手指|双手|手掌|手腕|hands? only|close.up of (?:the )?hands?/i.test(t))return ["hand"];
+ if(/发丝|头发特写|只露.{0,3}头发|hair only/i.test(t))return ["hair"];
+ if(/背影|背对|from behind|back view/i.test(t))return ["hair","body","outfit"];
+ if(/脸部|面部|大头照|portrait|face close/i.test(t))return ["face","hair"];
+ return all;
+}
+function plan(raw){
+ const match=raw.match(/\[RL:([a-f0-9]+):([^\]]*)\]/i), ctx=contexts.get(match?.[1]);
+ const prompt=raw.replace(/\[RL:[^\]]*\]/ig,"").trim();
+ const t=prompt.split(/Avoid:|negative prompt:/i)[0].toLowerCase();
+ const pool=db.people, selected=new Map(), isMirror=mirror.test(t), isPOV=pov.test(t)&&!isMirror;
+ function add(p,v){if(p&&v.length)selected.set(p,v)}
+ if(!empty.test(t)&&!match?.[2].trim().match(/^none$/i)){
+ if(ctx&&Date.now()-ctx.time<1800000){
+ for(const item of match[2].split(";")){
+ const [idx,fields]=item.trim().split("=");
+ if(!/^\d+$/.test(idx))continue;
+ add(pool.find(p=>p.id===ctx.ids[+idx]),(fields||"").split("+").filter(x=>Object.hasOwn(parts,x)&&x!=="full"));
+ }
+ }else{
+ const clauses=t.split(/[,，。;；\n]|\s+and\s+|和|与/);
+ for(const p of pool){
+ const clause=clauses.find(s=>aliases(p).some(a=>/^[a-z0-9]+$/.test(a)?s.split(/[^a-z0-9]+/).includes(a):s.includes(a))&&!/拍摄者|画外|镜头外|不出镜|提到|想起|off.camera|out of frame|photographed by/.test(s));
+ if(clause)add(p,visible(clause)===all&&clauses.length<3&&!isPOV?visible(t):visible(clause));
+ }
+ const focus=pool.find(p=>p.id===db.focus), user=pool.filter(p=>p.role==="用户");
+ const me=user.length===1?user[0]:undefined;
+ if(!selected.size&&/自拍|selfie|solo|portrait|男生|女生|1girl|1boy|手臂特写|发丝特写|背影/.test(t))add(focus,visible(t));
+ if(/两人|双人|合照|couple|two people/.test(t)&&!isPOV){if(!selected.has(me))add(me,all);if(!selected.has(focus))add(focus,all)}
+ if(isPOV&&me){
+ const own=t.match(/(?:我的|自己的|my |viewer.s )(手臂|手指|手掌|手|arms?|hands?)/i);
+ if(own)add(me,/臂|arm/i.test(own[1])?["arm"]:["hand"]);
+ else selected.delete(me);
+ }
+ }
+ }
+ const rows=[...selected].map(([p,v])=>{
+ const ranked=p.images.map(img=>({img,score:img.tags.reduce((s,k)=>s+(v.includes(k)?({face:10,hair:7,arm:12,hand:12}[k]||4):k==="full"&&v.includes("body")?2:0),0)})).filter(x=>x.score).sort((a,b)=>b.score-a.score);
+ return {p,v,ranked};
+ });
+ const refs=[];
+ for(let i=0;i<12;i++)for(const row of rows){
+ const img=row.ranked[i]?.img;
+ if(img&&refs.length<db.limit)refs.push({person:row.p.name,img,row});
+ }
+ const lines=rows.map(({p,v},i)=>{
+ const nums=refs.flatMap((x,j)=>x.row===rows[i]?[j+1]:[]);
+ const detail=v.map(k=>p[k]?parts[k]+" "+p[k]:"").filter(Boolean).join(", ");
+ const mode=v.includes("face")?(p.lock?"Strict identity: preserve exact facial geometry, eyes, nose, lips and jaw.":"Keep identity and distinctive features, vary expression, gaze, head angle and movement with the story."):"Keep the face outside the frame. Use only visible details.";
+ return p.name+" ("+v.join(", ")+") "+(nums.length?"reference #"+nums.join(", #"):"text only")+" "+detail+". "+mode;
+ });
+ const style=[db.style,/夜|night|暗光/.test(t)?"available low light, slight sensor grain":"available light, soft falloff",isMirror?"credible mirror reflection, phone occlusion, no duplicate subject":isPOV?"eye-level first-person framing, natural foreshortening":"spontaneous off-center framing",rows.length>1?"distinct identities, unposed interaction, independent gaze, never blend faces":"",rows.some(r=>r.v.includes("face"))?"natural skin texture, no beauty filter or fixed smile":"","muted colors, subtle imperfections, respect the original framing"].filter(Boolean);
+ return {prompt:[prompt,...lines,style.join(", ")].join("\n"),refs:refs.map(({person,img})=>({person,img})),people:rows.map(r=>r.p.name+" / "+r.v.join("+"))};
+}
+async function contextProvider(c){
+ await ready;
+ if(!live||!db.enabled||!db.assist||!db.people.length)return "";
+ const conv=await api.conversation.get(c.conversationId), members=[c.contact?.id,conv?.contactId,...(conv?.members||[])].filter(Boolean).map(String);
+ const list=db.people.filter(p=>!p.bind||(p.role==="用户"?p.bind===String(c.userPersona?.id):members.includes(p.bind)));
+ if(!list.length)return "";
+ const token=crypto.randomUUID().replaceAll("-","").slice(0,12);
+ contexts.set(token,{time:Date.now(),ids:list.map(p=>p.id)});
+ if(contexts.size>60)contexts.delete(contexts.keys().next().value);
+ return "仅当原规则需要输出[图片]时，在图片提示词同行末尾附上 [RL:"+token+":编号=可见部位+可见部位;编号=可见部位]，无人或无匹配则编号部分写 none。结合对话、人物设定和视角判断实际入镜者，排除画外人，第一视角只标注可见身体，镜面按反射判断。部位仅限 face hair body arm hand outfit。编号表 "+list.map((p,i)=>i+" "+p.role+" "+aliases(p).join("/")).join("; ");
+}
+function baseURL(s){
+ const u=new URL(s);
+ if(u.protocol!=="https:"||u.username||u.password||u.search||u.hash||/sk-|bearer/i.test(s))throw Error("只填写 HTTPS 接口根地址，不含密钥和查询参数");
+ return u.href.replace(/\/+$/,"");
+}
+function file(data){
+ const [h,b]=data.split(","), bytes=Uint8Array.from(atob(b),c=>c.charCodeAt(0));
+ return new Blob([bytes],{type:h.slice(5,-7)});
+}
+function prepare(url,opt){
+ if(!live||!db.enabled||opt?.method!=="POST"||typeof url!=="string"||!db.base||!db.model)return;
+ const root=baseURL(db.base)+"/images/", edit=url===root+"edits";
+ if(!edit&&url!==root+"generations")return;
+ const b=opt.body;
+ if(edit?!(b instanceof FormData)||b.get("image")?.name!=="face-lock-reference.png"||b.has("mask")||b.has("image[]"):typeof b!=="string")return;
+ const data=edit?Object.fromEntries(b):JSON.parse(b);
+ if(!edit&&Object.hasOwn(data,"image"))return;
+ if(data.model!==db.model||!data.size||+data.n!==1||typeof data.prompt!=="string"||Object.keys(data).some(k=>!["model","prompt","size","n","image"].includes(k)))return;
+ const plain=data.prompt.replace(/^Use the uploaded image as the primary identity and face reference\.[\s\S]*?\n\n/,"");
+ const result=plan(plain);
+ if(result.refs.length===0&&edit&&result.people.length===0&&/Apply the uploaded identity reference only to /.test(data.prompt)){
+ const target=data.prompt.match(/Apply the uploaded identity reference only to (.+?)\.Preserve|Apply the uploaded identity reference only to (.+?)\. Preserve/);
+ const who=(target?.[1]||target?.[2]||"").toLowerCase();
+ const p=db.people.find(x=>aliases(x).includes(who));
+ if(p&&!empty.test(plain)&&!plain.includes("[RL:")&&!pov.test(plain))Object.assign(result,plan(p.name+", "+plain));
+ }
+ const headers=new Headers(opt.headers);
+ let body, dest=url;
+ if(result.refs.length){
+ dest=root+"edits";
+ headers.delete("content-type");
+ body=new FormData();
+ for(const k of ["model","size","n"])body.set(k,data[k]);
+ body.set("prompt",result.prompt);
+ result.refs.forEach(({img},i)=>body.append("image[]",file(img.data),"ref-"+(i+1)+".jpg"));
+ }else if(edit){
+ // Keep the native reference unless the scene explicitly excludes people.
+ if(!empty.test(plain)&&!result.people.length&&!/\[RL:[a-f0-9]+:none\]/i.test(plain))return;
+ dest=root+"generations";
+ headers.set("Content-Type","application/json");
+ body=JSON.stringify({model:data.model,size:data.size,n:1,prompt:result.prompt});
+ }else body=JSON.stringify({...data,prompt:result.prompt});
+ return {dest,options:{...opt,body,headers,redirect:"error"},record:{...result,at:Date.now(),route:dest.slice(root.length),status:"发送中"}};
+}
+const safe=s=>String(s).replace(/(?:bearer\s+|sk-|api[_ -]?key\s*[:=]\s*)[^\s,"]+/ig,"[已隐藏]").slice(0,200);
+async function wrapped(url,opt){
+ let req;
+ try{req=prepare(url,opt)}catch{api.ui.toast("映迹预处理失败，保留原请求")}
+ if(!req)return native.apply(this,arguments);
+ const {dest,options,record}=req;
+ db.logs.unshift(record);db.logs.length=Math.min(10,db.logs.length);
+ function update(s){record.status=s;save().catch(()=>{});renderLog?.()}
+ try{
+ const res=await native.call(window,dest,options);
+ if(res.ok)update("HTTP "+res.status+" · 接口已响应");
+ else{
+ let msg="";
+ try{
+ const error=(await res.clone().json()).error;
+ msg=String(error?.message||error?.code||"");
+ const secret=new Headers(opt.headers).get("authorization")?.replace(/^Bearer\s+/i,"");
+ if(secret)msg=msg.replaceAll(secret,"[隐藏]");msg=safe(msg);
+ }catch{}
+ update("HTTP "+res.status+" "+(msg||safe(res.statusText)));
+ }
+ return res;
+ }catch(e){update("网络错误 / "+safe(e.name));throw e}
+}
+function sync(){
+ if(live&&db.enabled&&window.fetch===native)window.fetch=wrapped;
+ if(!db.enabled&&window.fetch===wrapped)window.fetch=native;
+}
+window[key]={stop(){live=false;if(window.fetch===wrapped)window.fetch=native;contexts.clear();renderLog=null}};
+ready.then(sync).catch(()=>api.ui.toast("映迹读取失败"));
+async function photo(f){
+ if(!/^image\/(png|jpeg|webp)$/.test(f.type)||f.size>20000000)throw Error("仅支持 20 MB 内的 JPG、PNG、WebP");
+ const im=await createImageBitmap(f), canvas=document.createElement("canvas"), ratio=Math.min(1,1280/Math.max(im.width,im.height));
+ canvas.width=Math.max(1,Math.round(im.width*ratio));canvas.height=Math.max(1,Math.round(im.height*ratio));
+ const g=canvas.getContext("2d");g.fillStyle="white";g.fillRect(0,0,canvas.width,canvas.height);g.drawImage(im,0,0,canvas.width,canvas.height);im.close();
+ return {data:canvas.toDataURL("image/jpeg",.87),tags:["face"]};
+}
+function validate(x){
+ if(x.version!==version||!Array.isArray(x.people)||!Array.isArray(x.logs)||x.logs.length>10||!Number.isInteger(x.limit)||x.limit<1||x.limit>12)throw Error("备份格式不符");
+ for(const p of x.people){
+ if(!p.name||!Array.isArray(p.images)||[p.name,p.alias,p.id,p.role,p.bind,...all.concat("arm","hand").map(k=>p[k])].some(v=>typeof v!=="string"))throw Error("人物格式不符");
+ }
+ for(const im of [...x.people.flatMap(p=>p.images),...x.logs.flatMap(l=>l.refs.map(r=>r.img))]){
+ if(!/^data:image\/jpeg;base64,[A-Za-z0-9+/]+=*$/.test(im.data)||!Array.isArray(im.tags))throw Error("图片格式不符");
+ }
+ return {...fresh(),people:x.people,logs:x.logs,limit:x.limit,style:String(x.style),assist:!!x.assist,focus:String(x.focus||"")};
+}
+async function mount(el,ctx){
+ await ready;
+ const host=document.createElement("div");host.style.height="100%";el.replaceChildren(host);
+ const root=host.attachShadow({mode:"open"});
+ root.innerHTML=`<style>
+ *{box-sizing:border-box}main{height:100%;overflow:auto;background:#f4f4ef;color:#243630;font:14px/1.6 system-ui;padding:18px 15px 90px}section{max-width:680px;margin:auto}header,nav,.row{display:flex;align-items:center;gap:7px;flex-wrap:wrap}header{justify-content:space-between}h2{margin:6px 0}small{color:#60746a}nav{margin:14px 0}button,select,input,textarea{font:inherit;border-radius:11px;background:white;border:1px solid #dbe3de;padding:9px;color:inherit;max-width:100%}button{cursor:pointer}button.on{background:#23564b;color:white}article{background:white;padding:14px;border-radius:18px;margin:12px 0}label{display:block;margin:9px 0}input:not([type=checkbox]),textarea,select{display:block;width:100%}img{width:90px;height:104px;border-radius:10px;object-fit:contain;background:#edf1ec}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.6 system-ui}.bad{color:#a44532}summary{cursor:pointer}</style>
+ <main><section><header><h2>映迹 <small> / 01</small></h2><button>关闭</button></header><small></small><nav></nav><div></div></section></main>`;
+ const q=s=>root.querySelector(s), area=q("section>div");
+ q("header button").onclick=()=>ctx.ui.closeApp();
+ let tab=0, current=db.people[0], contacts=[],users=[];
+ try{[contacts,users]=await Promise.all([ctx.character.list(),ctx.persona.getUserPersonas()])}catch{}
+ function node(parent,tag,text=""){const n=document.createElement(tag);n.textContent=text;parent.append(n);return n}
+ function btn(parent,label,fn,cls=""){const b=node(parent,"button",label);b.className=cls;b.onclick=async()=>{try{await fn()}catch(e){ctx.ui.toast(safe(e.message))}};return b}
+ function field(parent,label,obj,k,opts,then){
+ const l=node(parent,"label",label), a=node(l,opts?"select":typeof obj[k]==="boolean"?"input":k==="face"||k==="style"?"textarea":"input");
+ if(opts)for(const [v,t] of opts)a.add(new Option(t,v));
+ if(typeof obj[k]==="boolean"){a.type="checkbox";a.checked=obj[k]}else a.value=obj[k]??"";
+ a.onchange=()=>{obj[k]=a.type==="checkbox"?a.checked:k==="limit"?+a.value:a.value.trim();then?.();if(obj===db||db.people.includes(obj))save().catch(()=>{})};
+ return a;
+ }
+ function preview(parent,img){const n=node(parent,"img");n.src=img.data;n.alt="参考图"}
+ function draw(){
+ q("section>small").textContent=db.enabled?"已启用 · "+db.model:"未启用 · 在接入页配置";
+ q("nav").replaceChildren();area.replaceChildren();
+ ["人物","接入","记录","备份"].forEach((t,i)=>btn(q("nav"),t,()=>{tab=i;draw()},tab===i?"on":""));
+ const box=node(area,"article");
+ if(tab===0){
+ const row=node(box,"div");row.className="row";
+ for(const p of db.people)btn(row,p.name||"未命名",()=>{current=p;draw()},p===current?"on":"");
+ btn(row,"＋ 人物",()=>{current={id:crypto.randomUUID(),name:"人物"+(db.people.length+1),role:"角色",bind:"",alias:"",images:[],lock:false,face:"",hair:"",body:"",arm:"",hand:"",outfit:""};db.people.push(current);draw();return save()});
+ const p=current;
+ if(!p)return void node(box,"p","先添加出镜人物，再为每张图勾选能看清的部位。");
+ field(box,"身份",p,"role",["用户","角色","其他"].map(t=>[t,t]),()=>{p.bind="";draw()});
+ if(p.role!=="其他"){
+ const list=p.role==="用户"?users:contacts;
+ field(box,"绑定 Roche 身份",p,"bind",[["","按名称匹配"],...list.map(o=>[o.id,o.name||o.handle||o.id])],()=>{
+ const o=list.find(x=>String(x.id)===p.bind);if(o){p.name=o.name||o.handle||p.name;p.alias=o.handle||p.alias}draw()});
+ }
+ field(box,"姓名",p,"name",null,draw);field(box,"别名（逗号分隔）",p,"alias");
+ field(box,"强锁脸（关闭为自然参考）",p,"lock");
+ for(const k of Object.keys(parts).slice(0,-1))field(box,parts[k],p,k);
+ node(box,"p","上传后请校对部位标签，默认仅勾选脸。");
+ const up=node(box,"input");up.type="file";up.multiple=true;up.accept="image/jpeg,image/png,image/webp";
+ up.onchange=async()=>{try{for(const f of up.files)p.images.push(await photo(f))}catch(e){ctx.ui.toast(e.message)}draw();await save()};
+ for(const img of p.images){
+ const r=node(box,"div");r.className="row";preview(r,img);
+ for(const [k,t] of Object.entries(parts)){
+ const l=node(r,"label",t),c=node(l,"input");c.type="checkbox";c.checked=img.tags.includes(k);c.onchange=()=>{img.tags=c.checked?[...img.tags,k]:img.tags.filter(x=>x!==k);save()};
+ }
+ btn(r,"删除图",()=>{p.images=p.images.filter(x=>x!==img);draw();return save()},"bad");
+ }
+ btn(box,"删除人物",()=>{if(confirm("删除图库中的此人物？历史快照会保留。")){db.people=db.people.filter(x=>x!==p);current=db.people[0];draw();return save()}},"bad");
+ }else if(tab===1){
+ node(box,"p","仅用于确认支持 image[] 的直连服务。相同地址和模型的其他插件请求也可能匹配。请勿填写密钥。");
+ const draft={base:db.base,model:db.model};
+ field(box,"与 Roche 相同的根地址，例如 https://api.openai.com/v1",draft,"base");
+ field(box,"与 Roche 完全一致的模型名",draft,"model");
+ field(box,"无标注时的默认主角（跨会话）",db,"focus",[["","不推断"],...db.people.map(p=>[p.id,p.name])]);
+ field(box,"每次最多提交",db,"limit",Array.from({length:12},(_,i)=>[i+1,String(i+1)]));
+ field(box,"画风补充",db,"style");
+ field(box,"利用原聊天模型标注出镜者（会发送姓名及别名）",db,"assist");
+ btn(box,"保存并启用",()=>{if(!/^[\w./:-]+$/.test(draft.model)||/sk-/i.test(draft.model))throw Error("请核对模型名称");db.base=baseURL(draft.base);db.model=draft.model;db.enabled=true;sync();draw();return save()},"on");
+ btn(box,"停止接入",()=>{db.enabled=false;contexts.clear();sync();draw();return save()});
+ const trial=node(box,"textarea");trial.placeholder="输入提示词，本地预演";const out=node(box,"pre");
+ btn(box,"预演匹配",()=>{const r=plan(trial.value);out.textContent=r.refs.length+" 张\n"+r.prompt});
+ }else if(tab===2){
+ node(box,"p","最近 10 次接管请求 · HTTP 成功不代表出图成功。");
+ btn(box,"清空记录",()=>{db.logs=[];draw();return save()});
+ for(const l of db.logs){
+ const a=node(area,"article");node(a,"small",new Date(l.at).toLocaleString()+" / "+l.route);
+ node(a,"h3",l.refs.length+" 张 · "+l.status);
+ node(a,"p",l.people.join("，"));
+ const r=node(a,"div");r.className="row";
+ for(const ref of l.refs){const d=node(r,"div");preview(d,ref.img);node(d,"div",ref.person)}
+ const det=node(a,"details");node(det,"summary","最终提示词");node(det,"pre",l.prompt);
+ }
+ }else{
+ node(box,"p","JSON 包含人物照片、特征和历史提示词。请私密保存。导入会覆盖本地图库与记录并关闭接入。");
+ btn(box,"清除全部本地数据",async()=>{if(confirm("清除映迹图库、设置和全部记录？")){db=fresh();current=null;contexts.clear();sync();draw();await save()}},"bad");
+ btn(box,"导出 JSON",()=>{const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([JSON.stringify({...db,base:"",model:"",enabled:false})],{type:"application/json"}));a.download="lens-1.0.0.json";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000)});
+ const inp=node(box,"input");inp.type="file";inp.accept=".json";inp.onchange=async()=>{try{const data=validate(JSON.parse(await inp.files[0].text()));if(confirm("确定覆盖图库与记录？")){db=data;contexts.clear();sync();current=db.people[0];draw();await save()}}catch{ctx.ui.toast("导入失败，请检查备份和可用空间")}};
+ }
+ }
+ renderLog=()=>{if(tab===2)draw()};draw();
+}
+window.RochePlugin.register({id,name,version,chat:{contextProvider},apps:[{id,name,icon:"photo_library",mount,unmount(){renderLog=null}}]});
+})();
