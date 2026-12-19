@@ -1,16 +1,16 @@
 (() => {
 "use strict";
-const id="roche-lens", version="1.0.0", name="映迹 · 多图参考", key=Symbol.for(id);
+const id="roche-lens", version="1.1.0", name="映迹 · 多图参考", key=Symbol.for(id);
 window[key]?.stop();
 const api=window.Roche, native=window.fetch, storage=api.storage;
-let live=true, renderLog, queue=Promise.resolve(), contexts=new Map();
+let showSave;let live=true, renderLog, queue=Promise.resolve(), contexts=new Map();
 const fresh=()=>({version,enabled:false,base:"",model:"",style:"自然手机摄影",limit:6,people:[],logs:[],focus:"",assist:true});
 let db=fresh();
-const ready=storage.get(id).then(x=>{if(x?.version===version) db=x});
+const ready=storage.get(id).then(x=>{if(x){if(![version,"1.0.0"].includes(x.version))throw Error("版本不兼容，已停止写入");db={...fresh(),...x,version}}});
 function save(){
- const copy=structuredClone(db);
+ const copy=structuredClone(db);showSave?.("保存中…");
  queue=queue.catch(()=>{}).then(()=>storage.set(id,copy));
- queue.catch(()=>api.ui.toast("映迹保存失败，请检查本地空间"));
+ const job=queue;job.then(()=>{if(queue===job)showSave?.("已保存到本机")},()=>{if(queue===job)showSave?.("保存失败，请检查空间");api.ui.toast("映迹保存失败，请检查本地空间")});
  return queue;
 }
 const parts={face:"脸",hair:"发型",body:"体型",arm:"手臂/纹身",hand:"手",outfit:"服装",full:"全身"};
@@ -26,7 +26,15 @@ function visible(t){
  if(/脸部|面部|大头照|portrait|face close/i.test(t))return ["face","hair"];
  return all;
 }
-function plan(raw){
+function namesFor(p,pool){
+ const names=aliases(p),tokens=p.name.toLowerCase().trim().split(/\s+/);
+ if(tokens.length>1)for(const token of tokens){
+ if(/^[a-z]{3,}$/.test(token)&&!pool.some(other=>other!==p&&aliases(other).some(n=>n.split(/\s+/).includes(token))))names.push(token);
+ }
+ return [...new Set(names)];
+}
+function modeName(p,v){return !v.includes("face")?"局部参考 · 不锁脸":p.lock?"强锁脸":"自然参考"}
+function plan(raw,previewOnly=false){
  const match=raw.match(/\[RL:([a-f0-9]+):([^\]]*)\]/i), ctx=contexts.get(match?.[1]);
  const prompt=raw.replace(/\[RL:[^\]]*\]/ig,"").trim();
  const t=prompt.split(/Avoid:|negative prompt:/i)[0].toLowerCase();
@@ -42,12 +50,12 @@ function plan(raw){
  }else{
  const clauses=t.split(/[,，。;；\n]|\s+and\s+|和|与/);
  for(const p of pool){
- const clause=clauses.find(s=>aliases(p).some(a=>/^[a-z0-9]+$/.test(a)?s.split(/[^a-z0-9]+/).includes(a):s.includes(a))&&!/拍摄者|画外|镜头外|不出镜|提到|想起|off.camera|out of frame|photographed by/.test(s));
+ const clause=clauses.find(s=>namesFor(p,pool).some(a=>/^[a-z0-9]+$/.test(a)?s.split(/[^a-z0-9]+/).includes(a):s.includes(a))&&!/拍摄者|画外|镜头外|不出镜|提到|想起|off.camera|out of frame|photographed by/.test(s));
  if(clause)add(p,visible(clause)===all&&clauses.length<3&&!isPOV?visible(t):visible(clause));
  }
  const focus=pool.find(p=>p.id===db.focus), user=pool.filter(p=>p.role==="用户");
  const me=user.length===1?user[0]:undefined;
- if(!selected.size&&/自拍|selfie|solo|portrait|男生|女生|1girl|1boy|手臂特写|发丝特写|背影/.test(t))add(focus,visible(t));
+ if(!selected.size&&!/画外|不出镜|提到|想起|镜头外|off.camera|out of frame|photographed by/.test(t)&&/^(?:他|她)(?:站在|坐在|躺在|看着|低头|拿着)|自拍|selfie|solo|portrait|男生|女生|1girl|1boy|手臂特写|发丝特写|背影/.test(t))add(focus,visible(t));
  if(/两人|双人|合照|couple|two people/.test(t)&&!isPOV){if(!selected.has(me))add(me,all);if(!selected.has(focus))add(focus,all)}
  if(isPOV&&me){
  const own=t.match(/(?:我的|自己的|my |viewer.s )(手臂|手指|手掌|手|arms?|hands?)/i);
@@ -55,6 +63,10 @@ function plan(raw){
  else selected.delete(me);
  }
  }
+ }
+ if(selected.size===1&&!isPOV&&!/手未入镜|手不入镜|看不到手|hands? out of frame/.test(t)&&/手(?:里|中)?(?:拿|握|持|捧|举|提|端)|拿着手机|握着手机|holding (?:a |the |his |her )?(?:phone|cup|glass)/i.test(t)){
+ const [[who,v]]=selected;
+ if(v.includes("body")&&!v.includes("hand"))selected.set(who,[...v,"hand"]);
  }
  const rows=[...selected].map(([p,v])=>{
  const ranked=p.images.map(img=>({img,score:img.tags.reduce((s,k)=>s+(v.includes(k)?({face:10,hair:7,arm:12,hand:12}[k]||4):k==="full"&&v.includes("body")?2:0),0)})).filter(x=>x.score).sort((a,b)=>b.score-a.score);
@@ -72,7 +84,7 @@ function plan(raw){
  return p.name+" ("+v.join(", ")+") "+(nums.length?"reference #"+nums.join(", #"):"text only")+" "+detail+". "+mode;
  });
  const style=[db.style,/夜|night|暗光/.test(t)?"available low light, slight sensor grain":"available light, soft falloff",isMirror?"credible mirror reflection, phone occlusion, no duplicate subject":isPOV?"eye-level first-person framing, natural foreshortening":"spontaneous off-center framing",rows.length>1?"distinct identities, unposed interaction, independent gaze, never blend faces":"",rows.some(r=>r.v.includes("face"))?"natural skin texture, no beauty filter or fixed smile":"","muted colors, subtle imperfections, respect the original framing"].filter(Boolean);
- return {prompt:[prompt,...lines,style.join(", ")].join("\n"),refs:refs.map(({person,img})=>({person,img})),people:rows.map(r=>r.p.name+" / "+r.v.join("+"))};
+ return {...(previewOnly?{rows}:{}),prompt:[prompt,...lines,style.join(", ")].join("\n"),refs:refs.map(({person,img})=>({person,img})),people:rows.map(r=>r.p.name+" · "+modeName(r.p,r.v)+" / "+r.v.map(k=>parts[k]).join("、"))};
 }
 async function contextProvider(c){
  await ready;
@@ -167,7 +179,7 @@ async function photo(f){
  return {data:canvas.toDataURL("image/jpeg",.87),tags:["face"]};
 }
 function validate(x){
- if(x.version!==version||!Array.isArray(x.people)||!Array.isArray(x.logs)||x.logs.length>10||!Number.isInteger(x.limit)||x.limit<1||x.limit>12)throw Error("备份格式不符");
+ if(![version,"1.0.0"].includes(x.version)||!Array.isArray(x.people)||!Array.isArray(x.logs)||x.logs.length>10||!Number.isInteger(x.limit)||x.limit<1||x.limit>12)throw Error("备份格式不符");
  for(const p of x.people){
  if(!p.name||!Array.isArray(p.images)||[p.name,p.alias,p.id,p.role,p.bind,...all.concat("arm","hand").map(k=>p[k])].some(v=>typeof v!=="string"))throw Error("人物格式不符");
  }
@@ -181,11 +193,11 @@ async function mount(el,ctx){
  const host=document.createElement("div");host.style.height="100%";el.replaceChildren(host);
  const root=host.attachShadow({mode:"open"});
  root.innerHTML=`<style>
- *{box-sizing:border-box}main{height:100%;overflow:auto;background:#f4f4ef;color:#243630;font:14px/1.6 system-ui;padding:18px 15px 90px}section{max-width:680px;margin:auto}header,nav,.row{display:flex;align-items:center;gap:7px;flex-wrap:wrap}header{justify-content:space-between}h2{margin:6px 0}small{color:#60746a}nav{margin:14px 0}button,select,input,textarea{font:inherit;border-radius:11px;background:white;border:1px solid #dbe3de;padding:9px;color:inherit;max-width:100%}button{cursor:pointer}button.on{background:#23564b;color:white}article{background:white;padding:14px;border-radius:18px;margin:12px 0}label{display:block;margin:9px 0}input:not([type=checkbox]),textarea,select{display:block;width:100%}img{width:90px;height:104px;border-radius:10px;object-fit:contain;background:#edf1ec}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.6 system-ui}.bad{color:#a44532}summary{cursor:pointer}</style>
- <main><section><header><h2>映迹 <small> / 01</small></h2><button>关闭</button></header><small></small><nav></nav><div></div></section></main>`;
+ *{box-sizing:border-box}main{height:100%;overflow:auto;background:#f4f4ef;color:#243630;font:14px/1.6 system-ui;padding:18px 15px 90px}section{max-width:680px;margin:auto}header,nav,.row{display:flex;align-items:center;gap:7px;flex-wrap:wrap}header{justify-content:space-between}h2{margin:6px 0}small{color:#60746a}nav{margin:14px 0}button,select,input,textarea{font:inherit;border-radius:11px;background:white;border:1px solid #dbe3de;padding:9px;color:inherit;max-width:100%}button{cursor:pointer}button.on{background:#23564b;color:white}article{background:white;padding:14px;border-radius:18px;margin:12px 0}label{display:block;margin:9px 0}input:not([type=checkbox]),textarea,select{display:block;width:100%}img{width:90px;height:104px;border-radius:10px;object-fit:contain;background:#edf1ec}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.6 system-ui}.bad{color:#a44532}summary{cursor:pointer;padding:10px 0}output{color:#236651}textarea,input,select{font-size:16px}textarea{min-height:100px}button{min-height:44px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(118px,1fr));gap:10px}.tile{border:1px solid #dbe3de;border-radius:12px;padding:7px;overflow-wrap:anywhere}.tile img{width:100%;height:145px}.tile small{display:block}.row button{flex:1}article{overflow-wrap:anywhere}details{margin-top:10px}h3{margin:14px 0 7px}</style>
+ <main><section><header><h2>映迹 <small> v${version}</small></h2><button>关闭</button></header><small></small><nav></nav><output aria-live="polite"></output><div></div></section></main>`;
  const q=s=>root.querySelector(s), area=q("section>div");
  q("header button").onclick=()=>ctx.ui.closeApp();
- let tab=0, current=db.people[0], contacts=[],users=[];
+ showSave=text=>q("output").textContent=text;let sample="";let tab=0, current=db.people[0], contacts=[],users=[];
  try{[contacts,users]=await Promise.all([ctx.character.list(),ctx.persona.getUserPersonas()])}catch{}
  function node(parent,tag,text=""){const n=document.createElement(tag);n.textContent=text;parent.append(n);return n}
  function btn(parent,label,fn,cls=""){const b=node(parent,"button",label);b.className=cls;b.onclick=async()=>{try{await fn()}catch(e){ctx.ui.toast(safe(e.message))}};return b}
@@ -215,8 +227,17 @@ async function mount(el,ctx){
  const o=list.find(x=>String(x.id)===p.bind);if(o){p.name=o.name||o.handle||p.name;p.alias=o.handle||p.alias}draw()});
  }
  field(box,"姓名",p,"name",null,draw);field(box,"别名（逗号分隔）",p,"alias");
- field(box,"强锁脸（关闭为自然参考）",p,"lock");
+ node(box,"h3","人物参考模式");
+ const modes=node(box,"div");modes.className="row";
+ const explanation=node(box,"small");
+ function paint(){
+ Array.from(modes.children).forEach((b,i)=>{const active=!!p.lock===!!i;b.className=active?"on":"";b.setAttribute("aria-pressed",String(active))});
+ explanation.textContent=p.lock?"强锁脸 · 脸入镜时强调五官比例与轮廓一致。":"自然参考 · 保留身份，表情、视线和动作随剧情变化。";
+ }
+ for(const lock of [false,true])btn(modes,lock?"强锁脸":"自然参考",()=>{p.lock=lock;paint();return save()});
+ paint();
  for(const k of Object.keys(parts).slice(0,-1))field(box,parts[k],p,k);
+ btn(box,"保存人物资料",()=>save(),"on");
  node(box,"p","上传后请校对部位标签，默认仅勾选脸。");
  const up=node(box,"input");up.type="file";up.multiple=true;up.accept="image/jpeg,image/png,image/webp";
  up.onchange=async()=>{try{for(const f of up.files)p.images.push(await photo(f))}catch(e){ctx.ui.toast(e.message)}draw();await save()};
@@ -239,8 +260,38 @@ async function mount(el,ctx){
  field(box,"利用原聊天模型标注出镜者（会发送姓名及别名）",db,"assist");
  btn(box,"保存并启用",()=>{if(!/^[\w./:-]+$/.test(draft.model)||/sk-/i.test(draft.model))throw Error("请核对模型名称");db.base=baseURL(draft.base);db.model=draft.model;db.enabled=true;sync();draw();return save()},"on");
  btn(box,"停止接入",()=>{db.enabled=false;contexts.clear();sync();draw();return save()});
- const trial=node(box,"textarea");trial.placeholder="输入提示词，本地预演";const out=node(box,"pre");
- btn(box,"预演匹配",()=>{const r=plan(trial.value);out.textContent=r.refs.length+" 张\n"+r.prompt});
+ node(box,"h3","参考图预演");
+ node(box,"small","仅在本机匹配，不发送照片、不生成新图。实际生图后请看「记录」。");
+ const trial=node(box,"textarea");trial.placeholder="输入人物和场景";trial.value=sample;
+ const start=btn(box,"预演匹配",runPreview,"on");
+ const out=node(box,"div");out.setAttribute("aria-live","polite");
+ trial.oninput=()=>{sample=trial.value;out.replaceChildren()};
+ function runPreview(){
+ sample=trial.value;out.replaceChildren();
+ if(!sample.trim())return void node(out,"p","请先填写场景。");
+ const r=plan(sample,true);
+ node(out,"h3","选中 "+r.refs.length+" 张 · 尚未发送");
+ if(!r.rows.length)node(out,"p",empty.test(sample)?"识别为无人场景。":"未识别出镜人物，请核对姓名、别名或默认主角。");
+ for(const info of r.people)node(out,"p",info);
+ const grid=node(out,"div");grid.className="grid";
+ r.refs.forEach(({person,img},i)=>{
+ const d=node(grid,"div");d.className="tile";preview(d,img);
+ node(d,"strong","#"+(i+1)+" "+person);
+ const row=r.rows.find(x=>x.p.images.includes(img));
+ node(d,"small","匹配 "+img.tags.filter(k=>row.v.includes(k)||k==="full"&&row.v.includes("body")).map(k=>parts[k]).join("、"));
+ });
+ const skipped=[];
+ for(const {p,ranked} of r.rows){
+ if(!ranked.length)node(out,"p",p.name+" 没有对应部位的参考图，将使用已有文字特征。");
+ p.images.forEach((img,i)=>{if(!r.refs.some(x=>x.img===img))skipped.push([img,p.name+" · 图 "+(i+1),ranked.some(x=>x.img===img)?"超过提交上限":img.tags.length?"可见部位不匹配":"没有标签"])});
+ }
+ if(skipped.length){
+ const more=node(out,"details");node(more,"summary","未选图片及原因（"+skipped.length+"）");
+ for(const [img,title,reason] of skipped){const d=node(more,"div");d.className="row";preview(d,img);node(d,"small",title+" · "+reason)}
+ }
+ const det=node(out,"details");node(det,"summary","查看预演提示词");node(det,"pre",r.prompt);
+ }
+ if(sample)runPreview();
  }else if(tab===2){
  node(box,"p","最近 10 次接管请求 · HTTP 成功不代表出图成功。");
  btn(box,"清空记录",()=>{db.logs=[];draw();return save()});
@@ -255,11 +306,11 @@ async function mount(el,ctx){
  }else{
  node(box,"p","JSON 包含人物照片、特征和历史提示词。请私密保存。导入会覆盖本地图库与记录并关闭接入。");
  btn(box,"清除全部本地数据",async()=>{if(confirm("清除映迹图库、设置和全部记录？")){db=fresh();current=null;contexts.clear();sync();draw();await save()}},"bad");
- btn(box,"导出 JSON",()=>{const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([JSON.stringify({...db,base:"",model:"",enabled:false})],{type:"application/json"}));a.download="lens-1.0.0.json";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000)});
+ btn(box,"导出 JSON",()=>{const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([JSON.stringify({...db,base:"",model:"",enabled:false})],{type:"application/json"}));a.download="lens-"+version+".json";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000)});
  const inp=node(box,"input");inp.type="file";inp.accept=".json";inp.onchange=async()=>{try{const data=validate(JSON.parse(await inp.files[0].text()));if(confirm("确定覆盖图库与记录？")){db=data;contexts.clear();sync();current=db.people[0];draw();await save()}}catch{ctx.ui.toast("导入失败，请检查备份和可用空间")}};
  }
  }
  renderLog=()=>{if(tab===2)draw()};draw();
 }
-window.RochePlugin.register({id,name,version,chat:{contextProvider},apps:[{id,name,icon:"photo_library",mount,unmount(){renderLog=null}}]});
+window.RochePlugin.register({id,name,version,chat:{contextProvider},apps:[{id,name,icon:"photo_library",mount,unmount(){showSave=null;renderLog=null}}]});
 })();

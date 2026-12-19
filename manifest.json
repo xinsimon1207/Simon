@@ -1,3 +1,7 @@
 {
- "id":"roche-lens","name":"映迹 · 多图参考","version":"1.0.0","entry":"lens.js","description":"本地人物图库与 GPT Image 多图编辑"
+  "id": "roche-lens",
+  "name": "映迹 · 多图参考",
+  "version": "1.1.0",
+  "entry": "lens.js",
+  "description": "本地人物图库与 GPT Image 多图编辑"
 }
