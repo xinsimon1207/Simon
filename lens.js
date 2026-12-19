@@ -1,12 +1,12 @@
 (() => {
 "use strict";
-const id="roche-lens", version="1.1.0", name="映迹 · 多图参考", key=Symbol.for(id);
+const id="roche-lens", version="1.2.0", name="映迹 · 多图参考", key=Symbol.for(id);
 window[key]?.stop();
 const api=window.Roche, native=window.fetch, storage=api.storage;
 let showSave;let live=true, renderLog, queue=Promise.resolve(), contexts=new Map();
 const fresh=()=>({version,enabled:false,base:"",model:"",style:"自然手机摄影",limit:6,people:[],logs:[],focus:"",assist:true});
 let db=fresh();
-const ready=storage.get(id).then(x=>{if(x){if(![version,"1.0.0"].includes(x.version))throw Error("版本不兼容，已停止写入");db={...fresh(),...x,version}}});
+const ready=storage.get(id).then(x=>{if(x){if(![version,"1.1.0","1.0.0"].includes(x.version))throw Error("版本不兼容，已停止写入");db={...fresh(),...x,version}}});
 function save(){
  const copy=structuredClone(db);showSave?.("保存中…");
  queue=queue.catch(()=>{}).then(()=>storage.set(id,copy));
@@ -106,7 +106,8 @@ function file(data){
  const [h,b]=data.split(","), bytes=Uint8Array.from(atob(b),c=>c.charCodeAt(0));
  return new Blob([bytes],{type:h.slice(5,-7)});
 }
-function prepare(url,opt){
+let jobNow=null,lastScene="",lastOutput=null,refreshResult;
+function prepare(url,opt,job){
  if(!live||!db.enabled||opt?.method!=="POST"||typeof url!=="string"||!db.base||!db.model)return;
  const root=baseURL(db.base)+"/images/", edit=url===root+"edits";
  if(!edit&&url!==root+"generations")return;
@@ -116,7 +117,11 @@ function prepare(url,opt){
  if(!edit&&Object.hasOwn(data,"image"))return;
  if(data.model!==db.model||!data.size||+data.n!==1||typeof data.prompt!=="string"||Object.keys(data).some(k=>!["model","prompt","size","n","image"].includes(k)))return;
  const plain=data.prompt.replace(/^Use the uploaded image as the primary identity and face reference\.[\s\S]*?\n\n/,"");
- const result=plan(plain);
+ let result;
+ if(job){
+ if(edit||job.record||!plain.includes(job.token)||db.base!==job.base||db.model!==job.model)return;
+ result={...job.payload,prompt:plain.replace(job.token,()=>job.payload.prompt)};
+ }else result=plan(plain);
  if(result.refs.length===0&&edit&&result.people.length===0&&/Apply the uploaded identity reference only to /.test(data.prompt)){
  const target=data.prompt.match(/Apply the uploaded identity reference only to (.+?)\.Preserve|Apply the uploaded identity reference only to (.+?)\. Preserve/);
  const who=(target?.[1]||target?.[2]||"").toLowerCase();
@@ -144,7 +149,10 @@ function prepare(url,opt){
 const safe=s=>String(s).replace(/(?:bearer\s+|sk-|api[_ -]?key\s*[:=]\s*)[^\s,"]+/ig,"[已隐藏]").slice(0,200);
 async function wrapped(url,opt){
  let req;
- try{req=prepare(url,opt)}catch{api.ui.toast("映迹预处理失败，保留原请求")}
+ const job=jobNow&&typeof opt?.body==="string"&&opt.body.includes(jobNow.token)?jobNow:null;
+ try{req=prepare(url,opt,job)}catch{if(!job)api.ui.toast("映迹预处理失败，保留原请求")}
+ if(job&&!req){job.blocked=true;throw Error("不匹配的生图配置")}
+ if(job)job.record=req.record;
  if(!req)return native.apply(this,arguments);
  const {dest,options,record}=req;
  db.logs.unshift(record);db.logs.length=Math.min(10,db.logs.length);
@@ -179,7 +187,7 @@ async function photo(f){
  return {data:canvas.toDataURL("image/jpeg",.87),tags:["face"]};
 }
 function validate(x){
- if(![version,"1.0.0"].includes(x.version)||!Array.isArray(x.people)||!Array.isArray(x.logs)||x.logs.length>10||!Number.isInteger(x.limit)||x.limit<1||x.limit>12)throw Error("备份格式不符");
+ if(![version,"1.1.0","1.0.0"].includes(x.version)||!Array.isArray(x.people)||!Array.isArray(x.logs)||x.logs.length>10||!Number.isInteger(x.limit)||x.limit<1||x.limit>12)throw Error("备份格式不符");
  for(const p of x.people){
  if(!p.name||!Array.isArray(p.images)||[p.name,p.alias,p.id,p.role,p.bind,...all.concat("arm","hand").map(k=>p[k])].some(v=>typeof v!=="string"))throw Error("人物格式不符");
  }
@@ -197,7 +205,7 @@ async function mount(el,ctx){
  <main><section><header><h2>映迹 <small> v${version}</small></h2><button>关闭</button></header><small></small><nav></nav><output aria-live="polite"></output><div></div></section></main>`;
  const q=s=>root.querySelector(s), area=q("section>div");
  q("header button").onclick=()=>ctx.ui.closeApp();
- showSave=text=>q("output").textContent=text;let sample="";let tab=0, current=db.people[0], contacts=[],users=[];
+ showSave=text=>q("output").textContent=text;let sample=lastScene;let tab=0, current=db.people[0], contacts=[],users=[];
  try{[contacts,users]=await Promise.all([ctx.character.list(),ctx.persona.getUserPersonas()])}catch{}
  function node(parent,tag,text=""){const n=document.createElement(tag);n.textContent=text;parent.append(n);return n}
  function btn(parent,label,fn,cls=""){const b=node(parent,"button",label);b.className=cls;b.onclick=async()=>{try{await fn()}catch(e){ctx.ui.toast(safe(e.message))}};return b}
@@ -260,14 +268,47 @@ async function mount(el,ctx){
  field(box,"利用原聊天模型标注出镜者（会发送姓名及别名）",db,"assist");
  btn(box,"保存并启用",()=>{if(!/^[\w./:-]+$/.test(draft.model)||/sk-/i.test(draft.model))throw Error("请核对模型名称");db.base=baseURL(draft.base);db.model=draft.model;db.enabled=true;sync();draw();return save()},"on");
  btn(box,"停止接入",()=>{db.enabled=false;contexts.clear();sync();draw();return save()});
- node(box,"h3","参考图预演");
- node(box,"small","仅在本机匹配，不发送照片、不生成新图。实际生图后请看「记录」。");
+ node(box,"h3","预演与生图");
+ node(box,"small","先预演选图，再点「生成图片」确认发送。使用 Roche 全局 OpenAI 兼容配置，需直连，按服务商标准计费。");
  const trial=node(box,"textarea");trial.placeholder="输入人物和场景";trial.value=sample;
  const start=btn(box,"预演匹配",runPreview,"on");
  const out=node(box,"div");out.setAttribute("aria-live","polite");
- trial.oninput=()=>{sample=trial.value;out.replaceChildren()};
+ const resultBox=node(box,"div");
+ function display(){
+ resultBox.replaceChildren();
+ if(jobNow){node(resultBox,"p","正在生成，请勿刷新或重复提交…");return}
+ if(!lastOutput)return;
+ const {message,src,scene}=lastOutput;
+ node(resultBox,"h3",message);
+ node(resultBox,"small","上次请求 · "+scene.slice(0,70));
+ if(src){
+ const im=node(resultBox,"img");im.style.cssText="display:block;width:100%;height:auto;margin:12px 0";im.alt="生成结果";im.referrerPolicy="no-referrer";
+ im.onerror=()=>{im.remove();node(resultBox,"p","图片加载失败，请检查网络或图片链接是否过期。")};
+ im.src=src;
+ node(resultBox,"small","长按图片保存。这里只临时保留最近一张，刷新页面前请先保存。");
+ }
+ }
+ refreshResult=display;display();
+ trial.oninput=()=>{lastScene=sample=trial.value;out.replaceChildren()};
+ async function generate(r,scene){
+ if(jobNow)return;
+ if(!live||!db.enabled||window.fetch!==wrapped)return ctx.ui.toast("请先保存并启用映迹，必要时刷新 Roche");
+ if(!ctx.ai?.generateImage)return ctx.ui.toast("当前 Roche 没有提供生图功能");
+ if(scene!==trial.value)return runPreview();
+ const payload=structuredClone({refs:r.refs,people:r.people,prompt:r.prompt});
+ if(!confirm("向 "+db.base+" 发送提示词和 "+r.refs.length+" 张参考图，用 "+db.model+" 生成一张图片？可能产生费用。"+(lastOutput?.src?"请先保存上次结果。":"")))return;
+ const job=jobNow={token:"LENS_"+crypto.randomUUID(),payload,base:db.base,model:db.model};
+ lastOutput=null;display();resultBox.scrollIntoView?.({block:"nearest"});
+ try{
+ const src=await ctx.ai.generateImage({prompt:job.token,config:{imageProvider:"openai",corsProxy:false}});
+ if(!job.record)lastOutput={scene,message:job.blocked?"已拦截，未发送。请核对 Roche 全局生图根地址、模型及请求格式。":"未捕获到生图请求，请检查 Roche 全局生图开关和 API 配置。"};
+ else if(typeof src==="string"&&/^(data:image\/(png|jpeg|webp|gif);base64,|https:\/\/)/i.test(src))lastOutput={scene,src,message:"生成完成 · 参考图 "+payload.refs.length+" 张"};
+ else lastOutput={scene,message:"没有取得图片 · "+job.record.status+"。请查看记录，不会自动重试。"};
+ }catch{lastOutput={scene,message:job.blocked?"已拦截，未发送。请核对 Roche 全局生图地址和模型。":"生成失败 · "+(job.record?.status||"请检查 Roche 原生生图配置")}}
+ finally{jobNow=null;refreshResult?.();if(refreshResult===display)resultBox.scrollIntoView?.({block:"nearest"})}
+ }
  function runPreview(){
- sample=trial.value;out.replaceChildren();
+ lastScene=sample=trial.value;out.replaceChildren();
  if(!sample.trim())return void node(out,"p","请先填写场景。");
  const r=plan(sample,true);
  node(out,"h3","选中 "+r.refs.length+" 张 · 尚未发送");
@@ -280,6 +321,10 @@ async function mount(el,ctx){
  const row=r.rows.find(x=>x.p.images.includes(img));
  node(d,"small","匹配 "+img.tags.filter(k=>row.v.includes(k)||k==="full"&&row.v.includes("body")).map(k=>parts[k]).join("、"));
  });
+ const scene=sample;
+ const submit=btn(out,"生成图片",()=>generate(r,scene),"on");
+ submit.style.cssText="width:100%;margin-top:12px;font-size:16px";
+ node(out,"small","确认后调用生图接口 · 可能产生费用");
  const skipped=[];
  for(const {p,ranked} of r.rows){
  if(!ranked.length)node(out,"p",p.name+" 没有对应部位的参考图，将使用已有文字特征。");
@@ -312,5 +357,5 @@ async function mount(el,ctx){
  }
  renderLog=()=>{if(tab===2)draw()};draw();
 }
-window.RochePlugin.register({id,name,version,chat:{contextProvider},apps:[{id,name,icon:"photo_library",mount,unmount(){showSave=null;renderLog=null}}]});
+window.RochePlugin.register({id,name,version,chat:{contextProvider},apps:[{id,name,icon:"photo_library",mount,unmount(){refreshResult=null;showSave=null;renderLog=null}}]});
 })();
